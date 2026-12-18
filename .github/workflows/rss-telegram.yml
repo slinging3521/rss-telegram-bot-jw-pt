@@ -2,7 +2,7 @@ name: RSS to Telegram
 
 on:
   schedule:
-    - cron: "*/30 * * * *" # A cada 30 min (UTC); ajuste conforme o volume
+    - cron: "*/15 * * * *"
   workflow_dispatch: {} # Permite disparar manualmente na aba Actions
 
 permissions:
