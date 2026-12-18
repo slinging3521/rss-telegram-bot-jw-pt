@@ -3,6 +3,7 @@ import json
 import os
 import re
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 import feedparser
@@ -33,6 +34,25 @@ def save_seen_ids(seen_ids: list[str]) -> None:
 def parse_feed_urls(raw: str) -> list[str]:
     parts = re.split(r"[\n,]+", raw)
     return [u.strip() for u in parts if u.strip()]
+
+
+def parse_min_date(raw: str) -> datetime | None:
+    raw = raw.strip()
+    if not raw:
+        return None
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    dt = datetime.fromisoformat(raw)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def entry_datetime(entry: dict) -> datetime | None:
+    struct = entry.get("published_parsed") or entry.get("updated_parsed")
+    if not struct:
+        return None
+    return datetime(*struct[:6], tzinfo=timezone.utc)
 
 
 def entry_id(entry: dict, feed_url: str) -> str:
@@ -74,6 +94,7 @@ def main() -> None:
     token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
     chat_id = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
     max_per_run = int(os.environ.get("MAX_ITEMS_PER_RUN", "5"))
+    min_published_at = parse_min_date(os.environ.get("MIN_PUBLISHED_AT", ""))
 
     if not feed_urls_raw or not token or not chat_id:
         raise SystemExit("Defina FEED_URLS, TELEGRAM_BOT_TOKEN e TELEGRAM_CHAT_ID.")
@@ -87,18 +108,23 @@ def main() -> None:
     for feed_url in feed_urls:
         parsed = feedparser.parse(feed_url)
         feed_title = html.unescape(parsed.feed.get("title", "Feed"))
-        # Feeds costumam vir do mais recente para o mais antigo; invertemos para publicar em ordem
         entries = list(reversed(parsed.entries))
         for entry in entries:
             eid = entry_id(entry, feed_url)
-            if eid not in seen_set:
-                new_entries.append((eid, feed_title, entry))
+            if eid in seen_set:
+                continue
+
+            if min_published_at is not None:
+                pub_dt = entry_datetime(entry)
+                if pub_dt is not None and pub_dt <= min_published_at:
+                    continue
+
+            new_entries.append((eid, feed_title, entry))
 
     if not new_entries:
-        print("Nenhum item novo encontrado.")
+        print("Nenhum item novo encontrado após a data de corte.")
         return
 
-    # Evita flood caso o feed tenha dezenas de itens acumulados
     to_publish = new_entries[:max_per_run]
 
     for eid, feed_title, entry in to_publish:
@@ -106,7 +132,10 @@ def main() -> None:
         link = (entry.get("link") or "").strip()
         summary = clean_summary(entry)
 
-        lines = [f"<b>{html.escape(feed_title)}</b>", f'<a href="{html.escape(link)}">{title}</a>' if link else title]
+        lines = [
+            f"<b>{html.escape(feed_title)}</b>",
+            f'<a href="{html.escape(link)}">{title}</a>' if link else title,
+        ]
         if summary:
             lines.append("")
             lines.append(html.escape(summary))
