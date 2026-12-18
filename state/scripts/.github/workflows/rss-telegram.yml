@@ -33,6 +33,7 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }} # Ex.: @meu_canal ou -1001234567890
           MAX_ITEMS_PER_RUN: "5"
+          MIN_PUBLISHED_AT: 2026-12-03T20:22:59Z
         run: python scripts/rss_to_telegram.py
 
       - name: Commit updated seen state
