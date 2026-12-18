@@ -134,7 +134,7 @@ def extract_image_url(entry: dict) -> str | None:
 def build_text(title: str, link: str, limit: int) -> str:
     safe_title = html.escape(title)
     safe_link = html.escape(link)
-    link_line = f'🔗 <a href="{safe_link}">{safe_link}</a>' if link else "🔗 "
+    link_line = f"🔗 {safe_link}" if link else "🔗 "
     text = f"📰 {safe_title}\n\n{link_line}"
     return text[:limit]
 
