@@ -131,33 +131,12 @@ def extract_image_url(entry: dict) -> str | None:
     return None
 
 
-def clean_summary(entry: dict, limit: int = 240) -> str:
-    raw = entry.get("summary") or entry.get("description") or ""
-    text = re.sub(r"<[^>]+>", " ", raw)
-    text = html.unescape(re.sub(r"\s+", " ", text)).strip()
-    if len(text) <= limit:
-        return text
-    return text[: limit - 1].rstrip() + "…"
-
-
-def build_text(feed_title: str, title: str, link: str, summary: str, limit: int) -> str:
-    header = [f"<b>{html.escape(feed_title)}</b>"]
-    link_line = f'<a href="{html.escape(link)}">{title}</a>' if link else title
-    header.append(link_line)
-
-    if not summary:
-        return "\n".join(header)[:limit]
-
-    base_len = len("\n".join(header)) + 2  # "\n\n"
-    remaining = limit - base_len
-    if remaining <= 20:
-        return "\n".join(header)[:limit]
-
-    escaped_summary = html.escape(summary)
-    if len(escaped_summary) > remaining:
-        escaped_summary = escaped_summary[: remaining - 1].rstrip() + "…"
-
-    return ("\n".join(header) + "\n\n" + escaped_summary)[:limit]
+def build_text(title: str, link: str, limit: int) -> str:
+    safe_title = html.escape(title)
+    safe_link = html.escape(link)
+    link_line = f'🔗 <a href="{safe_link}">{safe_link}</a>' if link else "🔗 "
+    text = f"📰 {safe_title}\n\n{link_line}"
+    return text[:limit]
 
 
 def send_telegram_message(token: str, chat_id: str, text: str) -> None:
@@ -210,11 +189,10 @@ def main() -> None:
     seen_list = load_seen_ids()
     seen_set = set(seen_list)
 
-    new_entries: list[tuple[str, str, dict]] = []
+    new_entries: list[tuple[str, dict]] = []
 
     for feed_url in feed_urls:
         parsed = feedparser.parse(feed_url)
-        feed_title = html.unescape(parsed.feed.get("title", "Feed"))
         entries = list(reversed(parsed.entries))
         for entry in entries:
             eid = entry_id(entry, feed_url)
@@ -226,7 +204,7 @@ def main() -> None:
                 if pub_dt is not None and pub_dt <= min_published_at:
                     continue
 
-            new_entries.append((eid, feed_title, entry))
+            new_entries.append((eid, entry))
 
     if not new_entries:
         print("Nenhum item novo encontrado após a data de corte.")
@@ -234,19 +212,18 @@ def main() -> None:
 
     to_publish = new_entries[:max_per_run]
 
-    for eid, feed_title, entry in to_publish:
-        title = html.escape(html.unescape(entry.get("title", "Sem título").strip()))
+    for eid, entry in to_publish:
+        title = html.unescape(entry.get("title", "Sem título").strip())
         link = (entry.get("link") or "").strip()
-        summary = clean_summary(entry, limit=240)
         image_url = extract_image_url(entry)
 
         sent = False
         if image_url:
-            caption = build_text(feed_title, title, link, summary, MAX_CAPTION_LEN)
+            caption = build_text(title, link, MAX_CAPTION_LEN)
             sent = send_telegram_photo(token, chat_id, image_url, caption)
 
         if not sent:
-            message = build_text(feed_title, title, link, summary, MAX_MESSAGE_LEN)
+            message = build_text(title, link, MAX_MESSAGE_LEN)
             send_telegram_message(token, chat_id, message)
 
         seen_list.append(eid)
