@@ -5,12 +5,15 @@ import re
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urljoin
 
 import feedparser
 import requests
 
 STATE_PATH = Path("state/seen.json")
 MAX_SEEN_IDS = 1000
+MAX_CAPTION_LEN = 1024
+MAX_MESSAGE_LEN = 4096
 
 
 def load_seen_ids() -> list[str]:
@@ -65,6 +68,69 @@ def entry_id(entry: dict, feed_url: str) -> str:
     return f"{feed_url}::{raw_id}"
 
 
+def is_image_url(url: str) -> bool:
+    clean = url.split("?", 1)[0].lower()
+    return clean.endswith((".jpg", ".jpeg", ".png", ".webp", ".gif"))
+
+
+def extract_image_url(entry: dict) -> str | None:
+    base_url = (entry.get("link") or "").strip()
+
+    # 1. media:content / media:thumbnail
+    for key in ("media_content", "media_thumbnail"):
+        items = entry.get(key) or []
+        if isinstance(items, dict):
+            items = [items]
+        for item in items:
+            url = (item.get("url") or "").strip()
+            mime = (item.get("type") or "").lower()
+            if url and (mime.startswith("image/") or is_image_url(url)):
+                return urljoin(base_url, url) if base_url else url
+
+    # 2. enclosures (ex.: WordPress / RSS)
+    for enc in entry.get("enclosures") or []:
+        url = (enc.get("href") or enc.get("url") or "").strip()
+        mime = (enc.get("type") or "").lower()
+        if url and (mime.startswith("image/") or is_image_url(url)):
+            return urljoin(base_url, url) if base_url else url
+
+    # 3. links com rel="enclosure" ou tipo imagem
+    for link_obj in entry.get("links") or []:
+        url = (link_obj.get("href") or "").strip()
+        mime = (link_obj.get("type") or "").lower()
+        rel = (link_obj.get("rel") or "").lower()
+        if url and (mime.startswith("image/") or (rel == "enclosure" and is_image_url(url))):
+            return urljoin(base_url, url) if base_url else url
+
+    # 4. Campos diretos comuns
+    for key in ("image", "featured_image", "thumbnail"):
+        val = entry.get(key)
+        if isinstance(val, str) and val.strip():
+            return urljoin(base_url, val.strip()) if base_url else val.strip()
+        if isinstance(val, dict) and (val.get("href") or val.get("url")):
+            url = (val.get("href") or val.get("url")).strip()
+            return urljoin(base_url, url) if base_url else url
+
+    # 5. Primeiro <img src="..."> no HTML do artigo/resumo
+    blobs = []
+    for content_item in entry.get("content") or []:
+        if isinstance(content_item, dict) and content_item.get("value"):
+            blobs.append(content_item["value"])
+    for key in ("summary", "description"):
+        if entry.get(key):
+            blobs.append(str(entry[key]))
+
+    img_re = re.compile(r'<img[^>]+src=["\']([^"\']+)["\']', re.IGNORECASE)
+    for blob in blobs:
+        match = img_re.search(blob)
+        if match:
+            url = html.unescape(match.group(1)).strip()
+            if url and not url.startswith("data:"):
+                return urljoin(base_url, url) if base_url else url
+
+    return None
+
+
 def clean_summary(entry: dict, limit: int = 240) -> str:
     raw = entry.get("summary") or entry.get("description") or ""
     text = re.sub(r"<[^>]+>", " ", raw)
@@ -72,6 +138,26 @@ def clean_summary(entry: dict, limit: int = 240) -> str:
     if len(text) <= limit:
         return text
     return text[: limit - 1].rstrip() + "…"
+
+
+def build_text(feed_title: str, title: str, link: str, summary: str, limit: int) -> str:
+    header = [f"<b>{html.escape(feed_title)}</b>"]
+    link_line = f'<a href="{html.escape(link)}">{title}</a>' if link else title
+    header.append(link_line)
+
+    if not summary:
+        return "\n".join(header)[:limit]
+
+    base_len = len("\n".join(header)) + 2  # "\n\n"
+    remaining = limit - base_len
+    if remaining <= 20:
+        return "\n".join(header)[:limit]
+
+    escaped_summary = html.escape(summary)
+    if len(escaped_summary) > remaining:
+        escaped_summary = escaped_summary[: remaining - 1].rstrip() + "…"
+
+    return ("\n".join(header) + "\n\n" + escaped_summary)[:limit]
 
 
 def send_telegram_message(token: str, chat_id: str, text: str) -> None:
@@ -86,7 +172,28 @@ def send_telegram_message(token: str, chat_id: str, text: str) -> None:
     resp.raise_for_status()
     data = resp.json()
     if not data.get("ok"):
-        raise RuntimeError(f"Telegram API error: {data}")
+        raise RuntimeError(f"Telegram sendMessage error: {data}")
+
+
+def send_telegram_photo(token: str, chat_id: str, photo_url: str, caption: str) -> bool:
+    url = f"https://api.telegram.org/bot{token}/sendPhoto"
+    payload = {
+        "chat_id": chat_id,
+        "photo": photo_url,
+        "caption": caption,
+        "parse_mode": "HTML",
+    }
+    try:
+        resp = requests.post(url, json=payload, timeout=25)
+        resp.raise_for_status()
+        data = resp.json()
+        if data.get("ok"):
+            return True
+        print(f"Aviso: sendPhoto falhou ({data}); usando sendMessage.")
+        return False
+    except Exception as exc:
+        print(f"Aviso: erro no sendPhoto para {photo_url}: {exc}; usando sendMessage.")
+        return False
 
 
 def main() -> None:
@@ -130,18 +237,17 @@ def main() -> None:
     for eid, feed_title, entry in to_publish:
         title = html.escape(html.unescape(entry.get("title", "Sem título").strip()))
         link = (entry.get("link") or "").strip()
-        summary = clean_summary(entry)
+        summary = clean_summary(entry, limit=240)
+        image_url = extract_image_url(entry)
 
-        lines = [
-            f"<b>{html.escape(feed_title)}</b>",
-            f'<a href="{html.escape(link)}">{title}</a>' if link else title,
-        ]
-        if summary:
-            lines.append("")
-            lines.append(html.escape(summary))
+        sent = False
+        if image_url:
+            caption = build_text(feed_title, title, link, summary, MAX_CAPTION_LEN)
+            sent = send_telegram_photo(token, chat_id, image_url, caption)
 
-        message = "\n".join(lines)[:4096]
-        send_telegram_message(token, chat_id, message)
+        if not sent:
+            message = build_text(feed_title, title, link, summary, MAX_MESSAGE_LEN)
+            send_telegram_message(token, chat_id, message)
 
         seen_list.append(eid)
         seen_set.add(eid)
